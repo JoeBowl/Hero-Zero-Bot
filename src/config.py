@@ -3,8 +3,8 @@ COOLDOWN = 5
 # Actions performed by the bot
 quests                = True
 train                 = True
-duels                 = True
-league_duels          = True
+duels                 = False
+league_duels          = False
 collect_hideout_rooms = True
 sell_inventory        = True
 world_boss            = False
@@ -12,6 +12,12 @@ claim_treasure_event  = True
 solve_treasure_event  = True
 buy_boosters          = False
 guild_battles         = True
+claim_expedition_event = True
+solve_expedition_event = True
+use_expedition_skill   = True
+collect_expedition_exit = True
+dungeons              = True
+retry_failed_dungeons = True
 
 # What to sell if sell_inventory is True
 sell_common = True
@@ -87,4 +93,13 @@ TIMERS = {
     "DAILY_RESET_BUFFER_MINUTES": 5,         # Minutes after midnight for daily reset
     "DAILY_RESET_HOUR": 0,                   # Hour of daily reset (0 = midnight)
     "DAILY_RESET_MINUTE": 0,                 # Minute of daily reset
+
+    # Expedition event timers
+    "EXPEDITION_EVENT_COOLDOWN": 10800,      # 3 saat
+    "EXPEDITION_EVENT_CHECK_RETRY": 60,      # Bekleme / hata durumunda tekrar dene
+
+    # Dungeon timers
+    "DUNGEON_FAIL_COOLDOWN": 3600,           # 60 dakika (constants.json'da yoksa yedek)
+    "DUNGEON_RECHECK_COOLDOWN": 3600,        # Yapılacak görev kalmadıysa 1 saat sonra kontrol et
+    "DUNGEON_CHECK_RETRY": 60,               # Hata durumunda tekrar dene
 }
