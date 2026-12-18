@@ -11,6 +11,7 @@ import src.bot as bot
 from functools import partial
 import datetime
 import time
+import traceback
 
 if __name__ == "__main__":
     defaultHeaders_filepath = f"{BASE_DIR}/src/defaultHeaders.txt"
@@ -21,6 +22,21 @@ if __name__ == "__main__":
     config_filepath = f"{BASE_DIR}/src/config.py"
 
     task_list  = [
+        tasks.Task("ClaimExpeditionEvent",
+            partial(tasks.do_claim_free_expedition_reveal_items,
+                defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, constants_filepath,
+                log_filepath=log_filepath, verbose=True)) if config.claim_expedition_event else None,
+
+        tasks.Task("Dungeons",
+            partial(tasks.do_dungeon,
+                defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, constants_filepath,
+                log_filepath=log_filepath, verbose=True)) if config.dungeons else None,        
+                
+        tasks.Task("ClaimTreasureEventFreeRewards",
+                    partial(tasks.do_claim_free_treasure_revel_items,
+                        defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, constants_filepath,
+                        log_filepath=log_filepath, verbose=True)) if config.claim_treasure_event else None,
+
         tasks.Task("Quest", 
             partial(tasks.do_quest,
                 defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, constants_filepath, 
@@ -57,11 +73,6 @@ if __name__ == "__main__":
                 defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath,
                 log_filepath=log_filepath, verbose=True)) if config.world_boss else None,
         
-        tasks.Task("ClaimTreasureEventFreeRewards",
-            partial(tasks.do_claim_free_treasure_revel_items,
-                defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, constants_filepath,
-                log_filepath=log_filepath, verbose=True)) if config.claim_treasure_event else None,
-        
         tasks.Task("BuyBoosters",
             partial(tasks.do_buy_boosters,
                 defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath,
@@ -78,37 +89,39 @@ if __name__ == "__main__":
     
     while True:
         now = datetime.datetime.now()
-        
-        # Login once every day
+
         if last_run_date is None or last_run_date < now.date():
             print("Logging in")
-            bot.request_user_info(defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, log_filepath=log_filepath, verbose=False)
-            last_run_date = now.date()
-        
+            try:
+                bot.request_user_info(defaultHeaders_filepath, defaultBody_filepath, autoLoginUser_filepath, log_filepath=log_filepath, verbose=False)
+                last_run_date = now.date()
+            except Exception as e:
+                print(f"Login failed: {e}. Retrying in 60s...")
+                time.sleep(60)
+                continue
+
         next_task = min(task_list, key=lambda t: t.next_available_time)
-        
+
         if next_task.is_available():
-            next_task.run()
+            try:
+                next_task.run()
+            except Exception as e:
+                print(f"[{next_task.name}] Error: {e}")
+                traceback.print_exc()
+                next_task.next_available_time = datetime.datetime.now() + datetime.timedelta(seconds=60)
         else:
-            # Sleep until the next task is ready
-            wait_time = (next_task.next_available_time - now).total_seconds()
-            finish_time = datetime.datetime.now() + datetime.timedelta(seconds=wait_time)
-            minutes = int(wait_time // 60)
-            seconds = int(wait_time % 60)
-            
+            wait_time = max((next_task.next_available_time - now).total_seconds(), 0)
             print("\nTask schedule:")
             for task in sorted(task_list, key=lambda t: t.next_available_time):
                 ready_in = (task.next_available_time - now).total_seconds()
-                
                 if ready_in <= 0:
                     status = "READY"
                 else:
                     minutes = int(ready_in // 60)
                     seconds = int(ready_in % 60)
                     status = f"in {minutes}m {seconds}s"
-
                 ready_at = task.next_available_time.strftime('%H:%M:%S')
                 print(f"  - {task.name}: {status} (at {ready_at})")
-            
+
             print(f"\nNext task: {next_task.name} (at {next_task.next_available_time:%H:%M:%S})")
             time.sleep(wait_time)

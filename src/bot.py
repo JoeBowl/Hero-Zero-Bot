@@ -294,7 +294,9 @@ def score_state(autoLoginUser_file, contants_data, override_item=None):
 
     # Build set counts inside the state
     for item in equipped:
-        template = contants_data["item_templates"][item['identifier']]
+        template = contants_data["item_templates"].get(item['identifier'])
+        if not template:
+            continue
         set_id = template.get("item_set_identifier")
 
         if set_id:
@@ -317,7 +319,9 @@ def score_state(autoLoginUser_file, contants_data, override_item=None):
 
         for threshold, bonus in bonuses.items():
             if count >= int(threshold):
-                total += int(math.floor(bonus["value"] * characters_stats[bonus["type"] - 1]))
+                idx = bonus["type"] - 1
+                if 0 <= idx < len(characters_stats):
+                    total += int(math.floor(bonus["value"] * characters_stats[idx]))
 
     return total
 
@@ -920,17 +924,19 @@ def linear_relaxation_probabilities(player_board, total_prizes, PRIZE_VALUE, UNR
     """
     Calculates a heuristic probability for each unrevealed cell to contain a prize
     using a linear relaxation approach with lsq_linear.
-    Returns a dictionary of (r, c): probability.
     """
-    grid_size = len(player_board)
-    prizes_found = sum(1 for r in range(len(player_board)) for c in range(len(player_board)) if player_board[r][c] == PRIZE_VALUE)
+    rows, cols = player_board.shape
+    prizes_found = sum(
+        1 for r in range(rows) for c in range(cols)
+        if player_board[r][c] == PRIZE_VALUE
+    )
 
     unrevealed_cells = []
     unrevealed_to_idx = {}
     idx_to_unrevealed = {}
 
-    for r in range(grid_size):
-        for c in range(grid_size):
+    for r in range(rows):
+        for c in range(cols):
             if player_board[r][c] == UNREVEALED_VALUE:
                 idx = len(unrevealed_cells)
                 unrevealed_cells.append((r, c))
@@ -938,91 +944,102 @@ def linear_relaxation_probabilities(player_board, total_prizes, PRIZE_VALUE, UNR
                 idx_to_unrevealed[idx] = (r, c)
 
     num_unrevealed = len(unrevealed_cells)
-    
     if num_unrevealed == 0:
-        return np.zeros_like(player_board, dtype=int)
+        return np.zeros_like(player_board, dtype=float)
 
-    clue_equations = [] # Stores (list of unrevealed cell indices, needed_prizes)
+    clue_equations = []
 
-    for r in range(grid_size):
-        for c in range(grid_size):
-            if player_board[r][c] >= 0 and player_board[r][c] <= 8: # It's a revealed clue
+    for r in range(rows):
+        for c in range(cols):
+            if 0 <= player_board[r][c] <= 8:
                 clue_value = player_board[r][c]
-
                 known_prizes_around_clue = 0
                 unrevealed_neighbors_indices = []
 
                 for dr in [-1, 0, 1]:
                     for dc in [-1, 0, 1]:
-                        if dr == 0 and dc == 0: continue # Skip the cell itself
+                        if dr == 0 and dc == 0:
+                            continue
                         nr, nc = r + dr, c + dc
-                        if 0 <= nr < grid_size and 0 <= nc < grid_size: # Check bounds
+                        if 0 <= nr < rows and 0 <= nc < cols:
                             if player_board[nr][nc] == PRIZE_VALUE:
                                 known_prizes_around_clue += 1
                             elif player_board[nr][nc] == UNREVEALED_VALUE:
-                                # This neighbor is unrevealed, add its index to the current clue's equation
                                 if (nr, nc) in unrevealed_to_idx:
                                     unrevealed_neighbors_indices.append(unrevealed_to_idx[(nr, nc)])
 
                 needed_prizes = clue_value - known_prizes_around_clue
-
-                # Only add a constraint if there are unrevealed neighbors involved
-                # and the needed prizes are within a valid range for the unrevealed neighbors
-                if len(unrevealed_neighbors_indices) > 0: # and 0 <= needed_prizes <= len(unrevealed_neighbors_indices):
+                if unrevealed_neighbors_indices and 0 <= needed_prizes <= len(unrevealed_neighbors_indices):
                     clue_equations.append((unrevealed_neighbors_indices, needed_prizes))
 
-    # Construct the matrix A and vector b for the linear system Ax = b
-    # Each clue equation forms a row in A and an entry in b
-    # Plus one additional row for the global prize count constraint
+    remaining_prizes = max(0, total_prizes - prizes_found)
     num_equations = len(clue_equations) + 1
     A = np.zeros((num_equations, num_unrevealed))
     b = np.zeros(num_equations)
 
-    # Populate A and b with clue constraints
     for i, (indices, rhs) in enumerate(clue_equations):
         for idx in indices:
             A[i, idx] = 1
         b[i] = rhs
 
-    # Add the global prize count constraint as the last row
-    # The sum of probabilities of all unrevealed cells must equal the remaining prizes
-    A[num_equations - 1, :] = 1 # All unrevealed cells contribute to the sum
-    b[num_equations - 1] = total_prizes - prizes_found
+    A[num_equations - 1, :] = 1
+    b[num_equations - 1] = min(remaining_prizes, num_unrevealed)
 
-    # Solve the linear system Ax = b for x (the probabilities)
-    # lsq_linear minimizes ||Ax - b||^2, which is suitable for potentially overdetermined/underdetermined systems
-    # and allows us to enforce bounds (probabilities must be between 0 and 1).
     res = lsq_linear(A, b, bounds=(0, 1))
 
-    # Map the solution probabilities back to (r, c) coordinates
     probability_board = np.zeros_like(player_board, dtype=float)
     for idx, prob_value in enumerate(res.x):
         r, c = idx_to_unrevealed[idx]
         probability_board[r][c] = prob_value
-    
+
     return probability_board
 
 def suggest_next_move(player_board, total_prizes, PRIZE_VALUE, UNREVEALED_VALUE, randomize_best=True, tolerance=0.005):
     """
-    Calculates prize probabilities and suggests the cell with the highest probability for the next move.
-    Returns (r, c, probability) of the suggested move.
+    Calculates prize probabilities and suggests an unrevealed cell with the highest probability.
+    Returns (r, c, probability, cell_probabilities).
     """
     cell_probabilities = linear_relaxation_probabilities(player_board, total_prizes, PRIZE_VALUE, UNREVEALED_VALUE)
 
-    positive_mask = cell_probabilities > 0
-
-    if not np.any(positive_mask):
+    unrevealed_mask = (player_board == UNREVEALED_VALUE)
+    if not np.any(unrevealed_mask):
         return None, None, 0.0, np.zeros_like(player_board, dtype=float)
 
-    max_prob = np.max(cell_probabilities)
+    masked_probs = np.where(unrevealed_mask, cell_probabilities, -1.0)
+    max_prob = float(np.max(masked_probs))
+
+    if max_prob <= 0:
+        unrevealed_coords = np.argwhere(unrevealed_mask)
+        r_chosen, c_chosen = random.choice(unrevealed_coords.tolist())
+        return int(r_chosen), int(c_chosen), 0.0, cell_probabilities
 
     if randomize_best:
-        candidate_cells = np.argwhere(np.abs(cell_probabilities - max_prob) <= tolerance)
+        candidate_cells = np.argwhere(unrevealed_mask & (np.abs(cell_probabilities - max_prob) <= tolerance))
         r_chosen, c_chosen = random.choice(candidate_cells.tolist())
     else:
-        r_chosen, c_chosen = np.unravel_index(np.argmax(cell_probabilities), cell_probabilities.shape)
+        r_chosen, c_chosen = np.unravel_index(np.argmax(masked_probs), masked_probs.shape)
 
-    return r_chosen, c_chosen, max_prob, cell_probabilities
+    return int(r_chosen), int(c_chosen), max_prob, cell_probabilities
+
+def _collect_pending_treasure_rewards(current_level, cells_info, request_file, body_file, autoLoginUser_file, constants_filepath, log_filepath=None, verbose=False):
+    if not isinstance(cells_info, dict):
+        return
+    for cell_data in list(cells_info.values()):
+        if not isinstance(cell_data, dict):
+            continue
+        if cell_data.get("type") == 2 and not cell_data.get("collected", True):
+            x = cell_data["x"]
+            y = cell_data["y"]
+            if verbose:
+                print(f"Collecting pending treasure reward at ({x}, {y})...")
+            claim_with_inventory_retry(
+                collect_treasure_cell_reward,
+                current_level, x, y, False,
+                request_file, body_file, autoLoginUser_file,
+                constants_file=constants_filepath,
+                log_filepath=log_filepath,
+                verbose=verbose
+            )
 
 def display_probabilities_board(probabilities):
     """
@@ -1050,93 +1067,150 @@ def display_probabilities_board(probabilities):
     print()
     
 def solve_treasure_event(request_file, body_file, autoLoginUser_file, constants_filepath, log_filepath=None, verbose=False):
-    PRIZE_VALUE = 9 # Represents a prize internally
-    UNREVEALED_VALUE = -1 # Represents an unrevealed cell on player_board
+    PRIZE_VALUE = 9
+    UNREVEALED_VALUE = -1
 
     while True:
         treasure_event = get_json_value(autoLoginUser_file, "data.treasure_event")
-        current_time = int(datetime.datetime.now().timestamp())
-        
-        # Check if the player has tokens to play
-        if treasure_event["event_reveal_items"] == 0:
-            print("No tokens, waiting for more...")
-            ts_reveal_item_collected = treasure_event["ts_reveal_item_collected"]
-            treasure_reveal_item_cooldown = get_json_value(constants_filepath, "event_treasure_free_reveal_item_cooldown", 0)
-            
+        if not treasure_event:
+            print("No treasure_event data found.")
+            return config.TIMERS["TREASURE_EVENT_CHECK_RETRY"]
+
+        current_time = int(time.time())
+        reveal_items = treasure_event.get("event_reveal_items") or 0
+        ts_reveal_item_collected = treasure_event.get("ts_reveal_item_collected") or 0
+        treasure_reveal_item_cooldown = get_json_value(constants_filepath, "event_treasure_free_reveal_item_cooldown") or 0
+
+        levels_raw = treasure_event.get("levels")
+        if not levels_raw:
+            print("No 'levels' field in data.treasure_event. Keys:", list(treasure_event.keys()))
+            return config.TIMERS["TREASURE_EVENT_CHECK_RETRY"]
+
+        levels = json.loads(levels_raw) if isinstance(levels_raw, str) else levels_raw
+        if not levels:
+            print("Treasure event 'levels' is empty.")
+            return config.TIMERS["TREASURE_EVENT_CHECK_RETRY"]
+
+        current_level = max(levels.keys(), key=int)
+        level_state = levels[current_level]
+        info = level_state.get("info", {})
+        cells_info = level_state.get("cells", {})
+        if isinstance(cells_info, list):
+            cells_info = {str(i): c for i, c in enumerate(cells_info)}
+
+        # Toplanmamış ödülleri hak 0 olsa bile önce topla
+        _collect_pending_treasure_rewards(
+            current_level, cells_info,
+            request_file, body_file, autoLoginUser_file, constants_filepath,
+            log_filepath=log_filepath, verbose=verbose
+        )
+
+        trophies_found = info.get("found") or 0
+        trophies_total = info.get("needed") or 0
+        boni_found = info.get("boni_found") or 0
+        boni_total = info.get("boni_amount") or 0
+        print(f"Level {current_level}: {trophies_found + boni_found}/{trophies_total + boni_total} rewards (tokens: {reveal_items})")
+
+        # Seviye bittiyse bir sonrakini aç (son seviyede çökmeden bekle)
+        if (trophies_total + boni_total) > 0 and (trophies_found + boni_found) >= (trophies_total + boni_total):
+            next_level_key = str(int(current_level) + 1)
+            next_level_info = get_json_value(
+                constants_filepath,
+                f"event_treasure_locations.standard_balancing.levels.{next_level_key}"
+            )
+            if not next_level_info:
+                print("Final treasure event level completed (or next level missing in constants.json).")
+                return time_until_daily_reset()
+
+            create_next_treasure_event_level(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
+            return max(next_level_info.get("unlock_duration") or 0, 1)
+
+        # Kilitli seviye beklemesi (int karşılaştırma ile)
+        current_level_ts_unlock = info.get("ts_unlock") or 0
+        if len(cells_info) == 0 and int(current_level) != 0 and current_level_ts_unlock > current_time:
+            wait_time = current_level_ts_unlock - current_time
+            print(f"Level {current_level} locked. Waiting {wait_time}s...")
+            return wait_time
+
+        # Hak 0 ise ASLA aşağı düşüp open_treasure_cell çağırma
+        if reveal_items <= 0:
             wait_time = (ts_reveal_item_collected + treasure_reveal_item_cooldown + 5) - current_time
             if wait_time > 0:
+                print(f"No tokens left. Next free claim in {wait_time}s...")
                 return wait_time
-    
-        levels = json.loads(treasure_event["levels"])
-        current_level = list(levels.keys())[-1]
-        trophies_found = levels[current_level]["info"]["found"]
-        trophies_total = levels[current_level]["info"]["needed"]
-        boni_found = levels[current_level]["info"]["boni_found"]
-        boni_total = levels[current_level]["info"]["boni_amount"]
-        print(f"Level {current_level}: {trophies_found + boni_found}/{trophies_total + boni_total} rewards")
-        
-        # Check if there are still rewards to be found in the current level. If not, go to the next level
-        if trophies_found + boni_found == trophies_total + boni_total:
-            create_next_treasure_event_level(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
-            
-            next_level_info = get_json_value(constants_filepath, f"event_treasure_locations.standard_balancing.levels.{int(current_level)+1}")
-            next_unlock_duration = next_level_info["unlock_duration"]
-            return next_unlock_duration
-            
-        cells_info = levels[current_level]["cells"]
-        level_info = get_json_value(constants_filepath, f"event_treasure_locations.standard_balancing.levels.{current_level}")
-        grid_size = level_info["grid_size"]
-        
-        # Check if the current level is ready to play, if not, wait
-        if len(cells_info) == 0 and current_level != 0:
-            current_level_ts_unlock = levels[current_level]["info"]["ts_unlock"]
-            
-            wait_time = current_level_ts_unlock - current_time
-            if wait_time > 0:
-                return wait_time
-    
-        player_board = np.array([[UNREVEALED_VALUE]*grid_size]*grid_size)
-    
-        if len(cells_info) > 0:
-            for cell_key, cell_data in cells_info.items():
-                x, y = cell_data["x"], cell_data["y"]
-                cell_type = cell_data["type"]
-                if cell_type == 1 or cell_type == 2:
-                    player_board[y][x] = PRIZE_VALUE
-                else:
-                    player_board[y][x] = cell_data["neighbours"]
-    
+            print("No tokens left yet (cooldown passed). Retrying in 60s...")
+            return config.TIMERS["TREASURE_EVENT_CHECK_RETRY"]
+
+        level_info = get_json_value(
+            constants_filepath,
+            f"event_treasure_locations.standard_balancing.levels.{current_level}"
+        )
+        if not level_info:
+            print(f"Level info missing in constants.json for level {current_level}. Update constants.json!")
+            return config.TIMERS["FALLBACK_TIMER"]
+
+        grid_size = level_info.get("grid_size")
+        grid_width = level_info.get("grid_width", grid_size)
+        grid_height = level_info.get("grid_height", grid_size)
+        if not grid_width or not grid_height:
+            print(f"Invalid grid dimensions for level {current_level}: {level_info}")
+            return config.TIMERS["FALLBACK_TIMER"]
+
+        player_board = np.full((grid_height, grid_width), UNREVEALED_VALUE, dtype=int)
+
+        for cell_data in cells_info.values():
+            x, y = cell_data["x"], cell_data["y"]
+            if not (0 <= y < grid_height and 0 <= x < grid_width):
+                print(f"Cell out of bounds ({x}, {y}) for grid {grid_width}x{grid_height}!")
+                return config.TIMERS["FALLBACK_TIMER"]
+            cell_type = cell_data.get("type", 0)
+            if cell_type in (1, 2):
+                player_board[y][x] = PRIZE_VALUE
+            elif "neighbours" in cell_data:
+                player_board[y][x] = cell_data["neighbours"]
+            else:
+                player_board[y][x] = -2  # açılmış ama ipucu sayısı olmayan hücre
+
         print(f"player_board:\n{player_board}")
-    
-        suggested_r, suggested_c, suggested_prob, cell_probabilities = suggest_next_move(player_board, trophies_total + boni_total, PRIZE_VALUE, UNREVEALED_VALUE)
-    
+
+        suggested_r, suggested_c, suggested_prob, cell_probabilities = suggest_next_move(
+            player_board, trophies_total + boni_total, PRIZE_VALUE, UNREVEALED_VALUE
+        )
+
+        if suggested_r is None or suggested_c is None:
+            print("No unrevealed cells left to open.")
+            return config.TIMERS["TREASURE_EVENT_CHECK_RETRY"]
+
         print("Calculated Prize Probabilities:")
         display_probabilities_board(cell_probabilities)
-        
-        if suggested_r is not None:
-            print(f"Next suggested move: ({suggested_c}, {suggested_r}) with probability {suggested_prob*100:.1f}%")
-        
+        print(f"Next suggested move: ({suggested_c}, {suggested_r}) with probability {suggested_prob*100:.1f}%")
+
         open_treasure_cell(current_level, suggested_c, suggested_r, False, request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
-        
-        levels_new = json.loads(get_json_value(autoLoginUser_file, "data.treasure_event.levels"))
-        cells_info_new = levels_new[current_level]["cells"]
-        if len(cells_info_new) > 0:
-            last_cell_key, last_cell_data = list(cells_info_new.items())[-1]
-        
-            if last_cell_data["type"] == 1:
-                if verbose:
-                    print("Hit a trophy!")
-            elif last_cell_data["type"] == 2:
-                if verbose:
-                    print("Hit a reward!")
-                    
-                if last_cell_data["collected"] == False:
-                    x = last_cell_data["x"]
-                    y = last_cell_data["y"]
-                    collect_treasure_cell_reward(current_level, x, y, False, request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
-            else:
-                if verbose:
-                    print(f"Hit an empty cell... neighbours: {last_cell_data['neighbours']}")
+
+        new_treasure_event = get_json_value(autoLoginUser_file, "data.treasure_event") or {}
+        levels_new_raw = new_treasure_event.get("levels", "{}")
+        levels_new = json.loads(levels_new_raw) if isinstance(levels_new_raw, str) else levels_new_raw
+        cells_info_new = levels_new.get(current_level, {}).get("cells", {})
+        if isinstance(cells_info_new, list):
+            cells_info_new = {str(i): c for i, c in enumerate(cells_info_new)}
+
+        _collect_pending_treasure_rewards(
+            current_level, cells_info_new,
+            request_file, body_file, autoLoginUser_file, constants_filepath,
+            log_filepath=log_filepath, verbose=verbose
+        )
+
+        if verbose and cells_info_new:
+            for c_data in cells_info_new.values():
+                if c_data.get("x") == suggested_c and c_data.get("y") == suggested_r:
+                    if c_data.get("type") == 1:
+                        print("Hit a trophy!")
+                    elif c_data.get("type") == 2:
+                        print("Hit a reward!")
+                    else:
+                        print(f"Hit an empty cell... neighbours: {c_data.get('neighbours')}")
+                    break
+
         print()
         time.sleep(0.5)   
          
@@ -1565,6 +1639,7 @@ def collect_treasure_cell_reward(level, x, y, discard_item, request_file, body_f
             f"Treasure reward collected successfully. "
             f"Level: {level}, X: {x}, Y: {y}, Discard item: {discard_item}"
         ),
+        ignore_errors=["errInventoryNoEmptySlot"],
         log_filepath=log_filepath,
         verbose=verbose
     )
@@ -1662,18 +1737,22 @@ def merge_json(json1, json2, path=None):
         return json2
 
 def log_response(action, response, log_file='src/log.txt'):
-    # Get the current timestamp
     timestamp = datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')
 
-    # Prepare the log entry
+    try:
+        response_json = response.json()
+    except ValueError:
+        response_json = {
+            'non_json_body': response.text[:500]
+        }
+
     log_entry = {
         'timestamp': timestamp,
         'action': action,
         'status_code': response.status_code,
-        'response_json': response.json()
+        'response_json': response_json
     }
 
-    # Write the log entry to the file
     with open(log_file, 'a') as log:
         log.write(json.dumps(log_entry) + '\n')
         
@@ -1764,38 +1843,48 @@ def perform_request(action, request_file, body_file, autoLoginUser_file, custom_
     ignore_errors = set(ignore_errors or [])
     
     for attempt in range(1, max_attempts + 1):
-        # Send the POST request
-        response = requests.post(url, headers=headers, data=encoded_body)
-    
+        try:
+            response = requests.post(url, headers=headers, data=encoded_body, timeout=30)
+        except requests.RequestException as e:
+            if attempt < max_attempts:
+                print(f"{action} network error (attempt {attempt}/{max_attempts}): {e}. Retrying...")
+                time.sleep(3)
+                continue
+            raise RuntimeError(f"{action} network error: {e}")
+
         if log_filepath:
             log_response(action, response, log_filepath)
-    
+
         try:
             response_json = response.json()
         except ValueError:
-            raise RuntimeError(f"{action} returned non-JSON response: {response.text[:200]}")
-    
-        if response_json["error"] == "":
+            if attempt < max_attempts:
+                print(f"{action} non-JSON response (status {response.status_code}, attempt {attempt}/{max_attempts}). Retrying...")
+                time.sleep(3)
+                continue
+            raise RuntimeError(f"{action} returned non-JSON response (status {response.status_code}): {response.text[:200]}")
+
+        if response_json.get("error") == "":
             if success_msg and verbose:
                 print(success_msg)
-    
+
             with open(autoLoginUser_file, 'r') as f:
                 data = json.load(f)
-    
+
             with open(autoLoginUser_file, 'w') as f:
                 json.dump(merge_json(data, response_json), f, indent=4)
-                
+
             return response_json
-        elif response_json["error"] == "errUserNotAuthorized":
+        elif response_json.get("error") == "errUserNotAuthorized":
             if attempt < max_attempts:
                 request_user_info(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
                 continue
             else:
                 break
-        elif response_json["error"] in ignore_errors:
+        elif response_json.get("error") in ignore_errors:
             return response_json
         else:
-            raise RuntimeError(f"{action} failed: {response_json['error']}")
+            raise RuntimeError(f"{action} failed: {response_json.get('error')}")
 
     raise RuntimeError(f"{action} failed after {max_attempts} attempts")
 
@@ -1843,3 +1932,600 @@ def request_user_info(request_file, body_file, autoLoginUser_file, log_filepath=
             txt_file.write(response.text)
 
         raise RuntimeError("Response error|request_user_info: Response is not in JSON format.")
+
+EXPEDITION_SKILL_COST_KEYS = {
+    1: "event_expedition_skill_horizontal_energy_cost",
+    2: "event_expedition_skill_x_energy_cost",
+    3: "event_expedition_skill_vertical_energy_cost",
+    4: "event_expedition_skill_circle_energy_cost",
+}
+
+_expedition_skill_blocked_states = set()
+_expedition_exit_attempted_states = set()
+_expedition_skill_min_cost = {2: 45}
+
+def claim_free_expedition_reveal_items(request_file, body_file, autoLoginUser_file, log_filepath=None, verbose=False):
+    return perform_request(
+        "claimFreeExpeditionRevealItems",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        success_msg="Free expedition reveal items claimed successfully",
+        ignore_errors=[
+            "errClaimFreeExpeditionRevealItemsCooldownActive",
+            "errClaimFreeTreasureRevealItemsCooldownActive",
+        ],
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def open_expedition_cell(target_column, target_row, premium, request_file, body_file, autoLoginUser_file, log_filepath=None, verbose=False):
+    return perform_request(
+        "openExpeditionCell",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        custom_body={
+            "targetColumn": str(target_column),
+            "targetRow": str(target_row),
+            "premium": "true" if premium else "false",
+        },
+        success_msg=f"Expedition cell opened: ({target_column}, {target_row})",
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def collect_all_expedition_cell_rewards(collect_exit_cell, discard_item, request_file, body_file, autoLoginUser_file, log_filepath=None, verbose=False):
+    return perform_request(
+        "collectAllExpeditionCellRewards",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        custom_body={
+            "collect_exit_cell": "true" if collect_exit_cell else "false",
+            "discard_item": "true" if discard_item else "false",
+        },
+        success_msg=f"Expedition cell rewards collected (exit={collect_exit_cell})",
+        ignore_errors=["errInventoryNoEmptySlot"],
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def use_expedition_skill(request_file, body_file, autoLoginUser_file, log_filepath=None, verbose=False):
+    return perform_request(
+        "useExpeditionSkill",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        success_msg="Expedition skill used successfully",
+        ignore_errors=["errUseExpeditionEventSkillNotEnoughEnergy"],
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def get_expedition_skill_energy_cost(constants_filepath, skill_id):
+    key = EXPEDITION_SKILL_COST_KEYS.get(skill_id)
+    if not key:
+        return None, None
+    val = get_json_value(constants_filepath, key)
+    if isinstance(val, (int, float)) and val > 0:
+        return int(val), key
+    return None, key
+
+
+def _parse_expedition_cells(cells_raw):
+    if not isinstance(cells_raw, dict) or not cells_raw:
+        return {}, 0, 0
+    board = {}
+    max_col = -1
+    max_row = -1
+    for key, cell in cells_raw.items():
+        if not isinstance(cell, dict):
+            continue
+        try:
+            col_str, row_str = str(key).split("_", 1)
+            col, row = int(col_str), int(row_str)
+        except ValueError:
+            continue
+        board[(col, row)] = cell
+        if col > max_col:
+            max_col = col
+        if row > max_row:
+            max_row = row
+    return board, max_col + 1, max_row + 1
+
+
+def _has_uncollected_expedition_rewards(board):
+    return any(
+        cell.get("o") and cell.get("t") != 1 and cell.get("r") and not cell.get("rc", False)
+        for cell in board.values()
+    )
+
+
+def _find_uncollected_expedition_exit_cell(board):
+    for pos, cell in board.items():
+        if cell.get("o") and cell.get("t") == 1 and not cell.get("rc", False):
+            return pos
+    return None
+
+
+def _count_unopened_neighbors(pos, unopened):
+    col, row = pos
+    ortho = sum(1 for dc, dr in [(-1, 0), (1, 0), (0, -1), (0, 1)] if (col + dc, row + dr) in unopened)
+    diag = sum(1 for dc, dr in [(-1, -1), (-1, 1), (1, -1), (1, 1)] if (col + dc, row + dr) in unopened)
+    box2 = sum(
+        1
+        for dc in range(-2, 3)
+        for dr in range(-2, 3)
+        if not (dc == 0 and dr == 0) and (col + dc, row + dr) in unopened
+    )
+    return ortho, diag, box2
+
+
+def _get_expedition_candidates(board, width, height, current_pos=None):
+    opened = {pos for pos, cell in board.items() if cell.get("o")}
+    unopened = {pos for pos, cell in board.items() if not cell.get("o")}
+    if not unopened:
+        return []
+
+    if not opened:
+        if current_pos in unopened:
+            return [current_pos]
+        return [min(unopened, key=lambda p: abs(p[0] - width // 2) + abs(p[1] - height // 2))]
+
+    ortho_dirs = [(-1, 0), (1, 0), (0, -1), (0, 1)]
+    return [
+        (col, row)
+        for (col, row) in unopened
+        if any((col + dc, row + dr) in opened for dc, dr in ortho_dirs)
+    ]
+
+
+def _choose_best_expedition_cell(board, frontier, skill_priority=False):
+    unopened = {pos for pos, cell in board.items() if not cell.get("o")}
+
+    def score_cell(pos):
+        ortho, diag, box2 = _count_unopened_neighbors(pos, unopened)
+        if skill_priority:
+            return (diag * 4 + ortho * 2 + box2 * 0.5, diag, ortho, box2)
+        return (ortho * 3 + diag * 2 + box2 * 0.5, ortho, diag, box2)
+
+    return max(frontier, key=score_cell)
+
+
+def _load_expedition_state(autoLoginUser_file):
+    exp = get_json_value(autoLoginUser_file, "data.expedition_event")
+    if not isinstance(exp, dict):
+        return None, None, None, None, {}, 0, 0
+
+    data_raw = exp.get("data")
+    exp_data = json.loads(data_raw) if isinstance(data_raw, str) else (data_raw or {})
+    levels = exp_data.get("l") or []
+    if not levels:
+        return exp, exp_data, None, None, {}, 0, 0
+
+    level_idx = len(levels) - 1
+    level_state = levels[level_idx]
+    board, width, height = _parse_expedition_cells(level_state.get("c"))
+    return exp, exp_data, level_idx, level_state, board, width, height
+
+
+def solve_expedition_event(request_file, body_file, autoLoginUser_file, constants_filepath, log_filepath=None, verbose=False):
+    retry_timer = config.TIMERS.get("EXPEDITION_EVENT_CHECK_RETRY", 60)
+    cooldown = get_json_value(constants_filepath, "event_expedition_free_reveal_item_cooldown") or 0
+    auto_use_skill = getattr(config, "use_expedition_skill", True)
+
+    skill_uses = 0
+    reward_collect_failures = 0
+    auto_collect_exit = getattr(config, "collect_expedition_exit", True)
+    exit_collect_failures = 0
+    max_iterations = 200
+
+    for _ in range(max_iterations):
+        exp, exp_data, level_idx, level_state, board, width, height = _load_expedition_state(autoLoginUser_file)
+        if not exp or not exp_data or level_state is None:
+            print("[Expedition] data.expedition_event bulunamadı veya eksik.")
+            return retry_timer
+
+        current_time = int(time.time())
+        ts_collected = exp.get("ts_reveal_item_collected") or 0
+        reveal_items = exp.get("event_reveal_items") or 0
+
+        # Yeni seviye henüz açılmamış/kilitli ise
+        if not board:
+            tsu = level_state.get("tsu") or 0
+            if tsu > current_time:
+                wait_time = tsu - current_time
+                print(f"[Expedition] Level {level_idx + 1} kilitli, {wait_time}s bekleniyor...")
+                return wait_time
+            print(f"[Expedition] Level {level_idx + 1} hücre haritası boş.")
+            return retry_timer
+
+        # Önce açılmış ama toplanmamış ödüller varsa topla (hak 0 olsa bile)
+        if _has_uncollected_expedition_rewards(board):
+            if reward_collect_failures >= 2:
+                print("[Expedition] Ödüller tekrar denemeye rağmen toplanamadı, bekleniyor...")
+                return retry_timer
+            try:
+                claim_with_inventory_retry(
+                    collect_all_expedition_cell_rewards,
+                    False, False,
+                    request_file, body_file, autoLoginUser_file,
+                    constants_file=constants_filepath,
+                    log_filepath=log_filepath,
+                    verbose=verbose,
+                )
+            except RuntimeError as e:
+                print(f"[Expedition] Ödül toplama hatası: {e}")
+                return retry_timer
+
+            _, _, _, _, board_after, _, _ = _load_expedition_state(autoLoginUser_file)
+            if _has_uncollected_expedition_rewards(board_after):
+                reward_collect_failures += 1
+                sync_game(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
+            else:
+                reward_collect_failures = 0
+            time.sleep(0.3)
+            continue
+
+        # Çıkış hücresi (t=1) açıldıysa topla ve sonraki seviyeye geç
+        exit_pos = _find_uncollected_expedition_exit_cell(board)
+        if exit_pos is not None and auto_collect_exit:
+            exit_key = (exp.get("id"), level_idx)
+            if exit_key not in _expedition_exit_attempted_states:
+                if verbose:
+                    print(f"[Expedition] Çıkış hücresi {exit_pos} toplanıp sonraki seviyeye geçiliyor...")
+                try:
+                    claim_with_inventory_retry(
+                        collect_all_expedition_cell_rewards,
+                        True, False,
+                        request_file, body_file, autoLoginUser_file,
+                        constants_file=constants_filepath,
+                        log_filepath=log_filepath,
+                        verbose=verbose,
+                    )
+                except RuntimeError as e:
+                    print(f"[Expedition] Çıkış hücresi toplama hatası: {e}")
+                    _expedition_exit_attempted_states.add(exit_key)
+                    return retry_timer
+
+                time.sleep(0.5)
+                _, _, level_idx_after, _, board_after, _, _ = _load_expedition_state(autoLoginUser_file)
+                new_idx = level_idx_after if level_idx_after is not None else level_idx
+                if (level_idx_after is not None and level_idx_after > level_idx) or _find_uncollected_expedition_exit_cell(board_after) is None:
+                    exit_collect_failures = 0
+                    if verbose:
+                        print(f"[Expedition] Sonraki seviyeye geçildi (Level {new_idx + 1}).")
+                    continue
+
+                exit_collect_failures += 1
+                if exit_collect_failures >= 2:
+                    _expedition_exit_attempted_states.add(exit_key)
+                    print("[Expedition] Çıkış hücresi tekrar denemeye rağmen toplanamadı, bu seviye normal devam ediyor...")
+                else:
+                    sync_game(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
+                    continue
+
+        opened = {pos for pos, cell in board.items() if cell.get("o")}
+        unopened = {pos for pos, cell in board.items() if not cell.get("o")}
+
+        cc, cr = level_state.get("cc"), level_state.get("cr")
+        current_pos = (cc, cr) if isinstance(cc, int) and isinstance(cr, int) else None
+
+        skill_id = exp_data.get("s")
+        skill_energy = exp_data.get("se") or 0
+        idr = exp_data.get("idr") or 0
+        skill_cost, skill_key = get_expedition_skill_energy_cost(constants_filepath, skill_id)
+
+        if skill_cost is not None:
+            skill_cost = max(skill_cost, _expedition_skill_min_cost.get(skill_id, 0))
+
+        if verbose:
+            print(
+                f"[Expedition] Level {level_idx + 1} ({width}x{height}) | "
+                f"opened={len(opened)}/{len(board)} | tokens={reveal_items} | "
+                f"skill s={skill_id} ({skill_key}) se={skill_energy}/{skill_cost} idr={idr}"
+            )
+
+        frontier = _get_expedition_candidates(board, width, height, current_pos)
+
+        # Tahtada açılacak komşu hücre kalmadıysa çıkış hücresini toplamayı dene
+        if not frontier:
+            exit_key = (exp.get("id"), level_idx, len(opened))
+            if exit_key not in _expedition_exit_attempted_states:
+                _expedition_exit_attempted_states.add(exit_key)
+                try:
+                    claim_with_inventory_retry(
+                        collect_all_expedition_cell_rewards,
+                        True, False,
+                        request_file, body_file, autoLoginUser_file,
+                        constants_file=constants_filepath,
+                        log_filepath=log_filepath,
+                        verbose=verbose,
+                    )
+                    time.sleep(0.5)
+                    continue
+                except RuntimeError as e:
+                    print(f"[Expedition] Çıkış hücresi toplama hatası: {e}")
+            print("[Expedition] Açılacak sınır hücre kalmadı.")
+            return retry_timer
+
+        skill_ready = (
+            auto_use_skill
+            and skill_cost is not None
+            and skill_energy >= skill_cost
+            and skill_uses < 5
+        )
+        skill_state_key = (skill_id, skill_energy, idr, len(opened), current_pos)
+
+        best_candidate = _choose_best_expedition_cell(board, frontier, skill_priority=skill_ready)
+
+        # x2 / aktif yetenek hazırsa ve konum verimliyse kullan
+        if skill_ready and current_pos is not None and skill_state_key not in _expedition_skill_blocked_states:
+            cur_ortho, cur_diag, _ = _count_unopened_neighbors(current_pos, unopened)
+            _, best_diag, _ = _count_unopened_neighbors(best_candidate, unopened)
+
+            should_use_now = (cur_ortho + cur_diag > 0) and (
+                reveal_items <= 0 or cur_diag >= 2 or cur_diag >= best_diag
+            )
+            if should_use_now:
+                try:
+                    if verbose:
+                        print(f"[Expedition] Yetenek kullanılıyor (s={skill_id}, se={skill_energy}/{skill_cost})...")
+                    skill_resp = use_expedition_skill(request_file, body_file, autoLoginUser_file, log_filepath=log_filepath, verbose=verbose)
+                    if skill_resp.get("error") == "errUseExpeditionEventSkillNotEnoughEnergy":
+                        _expedition_skill_min_cost[skill_id] = skill_energy + 5
+                        if verbose:
+                            print(f"[Expedition] Yetenek enerjisi yetmedi, sonraki deneme eşiği: {_expedition_skill_min_cost[skill_id]}")
+                        continue
+                    skill_uses += 1
+                    _, exp_data_after, _, _, _, _, _ = _load_expedition_state(autoLoginUser_file)
+                    new_se = (exp_data_after or {}).get("se") or 0
+                    if new_se >= skill_energy:
+                        _expedition_skill_blocked_states.add(skill_state_key)
+                    time.sleep(0.5)
+                    continue
+                except RuntimeError as e:
+                    print(f"[Expedition] Yetenek kullanılamadı (bu durum atlanıyor): {e}")
+                    _expedition_skill_blocked_states.add(skill_state_key)
+
+        # Hak 0 ise asla openExpeditionCell gönderme
+        if reveal_items <= 0:
+            wait_time = (ts_collected + cooldown + 5) - current_time
+            if cooldown > 0 and wait_time > 0:
+                print(f"[Expedition] Hak kalmadı. Sonraki ücretsiz talep {wait_time}s sonra.")
+                return wait_time
+            print("[Expedition] Hak kalmadı (süre dolmuş olabilir). 60s sonra tekrar denenecek.")
+            return retry_timer
+
+        target_col, target_row = best_candidate
+        if verbose:
+            o_cnt, d_cnt, _ = _count_unopened_neighbors(best_candidate, unopened)
+            print(f"[Expedition] Hücre açılıyor: ({target_col}, {target_row}) | komşu boş: ort={o_cnt}, çapraz={d_cnt}")
+
+        try:
+            open_expedition_cell(
+                target_col, target_row, False,
+                request_file, body_file, autoLoginUser_file,
+                log_filepath=log_filepath,
+                verbose=verbose,
+            )
+        except RuntimeError as e:
+            print(f"[Expedition] Hücre açma hatası ({target_col}, {target_row}): {e}")
+            return retry_timer
+
+        exp_new, _, _, _, board_new, _, _ = _load_expedition_state(autoLoginUser_file)
+        reveal_new = (exp_new or {}).get("event_reveal_items") or 0
+        opened_new = {pos for pos, cell in board_new.items() if cell.get("o")}
+
+        cell_new = board_new.get((target_col, target_row))
+        if cell_new:
+            ctype = cell_new.get("t")
+            if verbose:
+                print(f"[Expedition] Sonuç ({target_col}, {target_row}): t={ctype}, r={cell_new.get('r')}")
+            if ctype == 1:
+                if verbose:
+                    print("[Expedition] Çıkış hücresi (expedition_event_token) bulundu!")
+            elif ctype not in (0, 2, 3):
+                print(f"[Expedition] YENİ HÜCRE TİPİ ({target_col}, {target_row}): {cell_new}")
+                print(f"[Expedition] YENİ HÜCRE TİPİ ({target_col}, {target_row}): {cell_new}")
+
+        if reveal_new >= reveal_items and len(opened_new) <= len(opened):
+            print("[Expedition] Hücre açma sonrası durum değişmedi, döngü durduruldu.")
+            return retry_timer
+
+        time.sleep(0.5)
+
+    return retry_timer
+
+def start_dungeon_quest(dungeon_quest_id, request_file, body_file, autoLoginUser_file, finish_cooldown=False, log_filepath=None, verbose=False):
+    return perform_request(
+        "startDungeonQuest",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        custom_body={
+            "dungeon_quest_id": str(dungeon_quest_id),
+            "finish_cooldown": "true" if finish_cooldown else "false",
+        },
+        success_msg=f"Dungeon quest {dungeon_quest_id} started successfully",
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def finish_dungeon_quest(request_file, body_file, autoLoginUser_file, log_filepath=None, verbose=False):
+    return perform_request(
+        "finishDungeonQuest",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        success_msg="Dungeon quest finished successfully",
+        ignore_errors=["errFinishInvalidStatus"],
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def claim_dungeon_quest_rewards(request_file, body_file, autoLoginUser_file, discard_item=False, log_filepath=None, verbose=False):
+    return perform_request(
+        "claimDungeonQuestRewards",
+        request_file,
+        body_file,
+        autoLoginUser_file,
+        custom_body={
+            "discard_item": "true" if discard_item else "false",
+        },
+        success_msg="Dungeon quest rewards claimed successfully",
+        ignore_errors=["errInventoryNoEmptySlot"],
+        log_filepath=log_filepath,
+        verbose=verbose,
+    )
+
+
+def _dungeon_fails_path(autoLoginUser_file):
+    import os
+    return os.path.join(os.path.dirname(autoLoginUser_file), "dungeon_fails.json")
+
+
+def _load_dungeon_fails(autoLoginUser_file):
+    path = _dungeon_fails_path(autoLoginUser_file)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_dungeon_fails(autoLoginUser_file, fails):
+    path = _dungeon_fails_path(autoLoginUser_file)
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(fails, f, indent=2)
+
+
+def get_dungeon_quest_cooldown(constants_filepath):
+    val = get_json_value(constants_filepath, "dungeon_quest_cooldown")
+    if isinstance(val, (int, float)) and val > 0:
+        val = int(val)
+        return val * 60 if val <= 120 else val
+    return config.TIMERS.get("DUNGEON_FAIL_COOLDOWN", 3600)
+
+
+def _parse_dungeon_identifier(identifier):
+    d_num, q_num = 999, 999
+    if isinstance(identifier, str) and "_quest" in identifier:
+        left, right = identifier.split("_quest", 1)
+        d_digits = "".join(ch for ch in left if ch.isdigit())
+        q_digits = "".join(ch for ch in right if ch.isdigit())
+        if d_digits:
+            d_num = int(d_digits)
+        if q_digits:
+            q_num = int(q_digits)
+    return d_num, q_num
+
+
+def get_sorted_dungeon_quests(autoLoginUser_file, retry_failed=True, fail_ttl=86400):
+    character = get_json_value(autoLoginUser_file, "data.character") or {}
+    dungeons = get_json_value(autoLoginUser_file, "data.dungeons") or []
+    dungeon_quests = get_json_value(autoLoginUser_file, "data.dungeon_quests") or []
+
+    if not dungeon_quests:
+        return []
+
+    my_stats = get_stats(character) if "stat_total_stamina" in character else 0
+    my_level = character.get("level") or 0
+    now = int(time.time())
+    fails = _load_dungeon_fails(autoLoginUser_file)
+
+    active_quest_ids = {
+        d.get("current_dungeon_quest_id")
+        for d in dungeons
+        if isinstance(d, dict) and d.get("status") == 3 and d.get("current_dungeon_quest_id")
+    }
+
+    candidates = []
+    for q in dungeon_quests:
+        if not isinstance(q, dict) or q.get("status") != 1:
+            continue
+        qid = q.get("id")
+        if active_quest_ids and qid not in active_quest_ids:
+            continue
+
+        rewards_raw = q.get("rewards", "{}")
+        try:
+            rewards = json.loads(rewards_raw) if isinstance(rewards_raw, str) else (rewards_raw or {})
+        except (ValueError, TypeError):
+            rewards = {}
+
+        npc_level = rewards.get("npc_level", 9999)
+        if not isinstance(npc_level, (int, float)):
+            npc_level = 9999
+        hardmode = q.get("hardmode_difficulty") or 0
+        mode = q.get("mode") or 0
+        d_num, q_num = _parse_dungeon_identifier(q.get("identifier", ""))
+
+        fail_entry = fails.get(str(qid))
+        is_failed = False
+        fail_ts = 0
+        if isinstance(fail_entry, dict):
+            fail_ts = fail_entry.get("ts") or 0
+            prev_stats = fail_entry.get("stats") or 0
+            prev_level = fail_entry.get("level") or 0
+            not_stronger = (my_level <= prev_level) and (my_stats < max(prev_stats * 1.03, prev_stats + 100))
+            within_ttl = (now - fail_ts) < fail_ttl
+            if not_stronger and within_ttl:
+                is_failed = True
+
+        if is_failed and not retry_failed:
+            continue
+
+        sort_key = (
+            (1, fail_ts, npc_level, hardmode, mode, d_num, q_num)
+            if is_failed
+            else (0, npc_level, hardmode, mode, d_num, q_num, 0)
+        )
+
+        entry = q.copy()
+        entry["_npc_level"] = npc_level
+        entry["_hardmode"] = hardmode
+        entry["_mode"] = mode
+        entry["_is_failed"] = is_failed
+        entry["_sort_key"] = sort_key
+        candidates.append(entry)
+
+    candidates.sort(key=lambda item: item["_sort_key"])
+    return candidates
+
+
+def record_dungeon_result(autoLoginUser_file, quest_info, won):
+    qid = quest_info.get("id")
+    if qid is None:
+        return
+    fails = _load_dungeon_fails(autoLoginUser_file)
+    key = str(qid)
+
+    if won:
+        if key in fails:
+            fails.pop(key, None)
+            _save_dungeon_fails(autoLoginUser_file, fails)
+        return
+
+    character = get_json_value(autoLoginUser_file, "data.character") or {}
+    my_stats = get_stats(character) if "stat_total_stamina" in character else 0
+    my_level = character.get("level") or 0
+
+    fails[key] = {
+        "ts": int(time.time()),
+        "stats": my_stats,
+        "level": my_level,
+        "npc_level": quest_info.get("_npc_level"),
+        "hardmode": quest_info.get("_hardmode", quest_info.get("hardmode_difficulty", 0)),
+        "mode": quest_info.get("_mode", quest_info.get("mode", 0)),
+        "identifier": quest_info.get("identifier", ""),
+    }
+    _save_dungeon_fails(autoLoginUser_file, fails)
