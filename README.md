@@ -1,4 +1,4 @@
-# Hero-Zero-Bot
+# Hero-Zero-Bot (3.0)
 
 A multi-functional Python bot to automate Hero Zero progression.
 
